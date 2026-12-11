@@ -47,6 +47,8 @@ The final value yielded by `parse` will be the same as if you had called `JSON.p
 
 The `parse` function also matches `JSON.parse`'s behavior for invalid input. If the input stream cannot be parsed as the start of a valid JSON document, then parsing halts and an error is thrown. More precisely, the promise returned by the `next` method on the AsyncIterable rejects with an Error. Likewise if the input stream closes prematurely.
 
+Errors are reported as soon as the input chunk that makes the document impossible to complete is received; jsonriver does not keep reading the rest of the stream. When parsing stops early, either because of such an error or because the consumer stops iterating (e.g. with `break`), the input stream is released by calling its `return` method, so that upstream resources (such as a network response) can be freed. Prefixes that could still be completed into a valid document continue to be accepted.
+
 ## Invariants
 
 1.  Subsequent versions of a value will have the same type. i.e. we will never

@@ -273,4 +273,149 @@ suite('parse', () => {
     await assertSameAsJsonParse('__proto__', '{"__proto__":""}', true);
     await assertSameAsJsonParse('toString', '{"toString":null}', true);
   });
+
+  suite('erroring early', () => {
+    /** A stream that records how many chunks have been requested. */
+    class CountingStream implements AsyncIterable<string> {
+      chunksRequested = 0;
+      returned = false;
+      private readonly chunks: string[];
+      private index = 0;
+      constructor(chunks: string[]) {
+        this.chunks = chunks;
+      }
+      [Symbol.asyncIterator](): AsyncIterator<string> {
+        return {
+          next: () => {
+            this.chunksRequested++;
+            if (this.index >= this.chunks.length) {
+              return Promise.resolve({done: true, value: undefined});
+            }
+            return Promise.resolve({
+              done: false,
+              value: this.chunks[this.index++]!,
+            });
+          },
+          return: () => {
+            this.returned = true;
+            return Promise.resolve({done: true, value: undefined});
+          },
+        };
+      }
+    }
+
+    /**
+     * Asserts that parsing the given chunks fails as soon as the chunk with
+     * index `invalidChunkIndex` has been requested, and that no further chunks
+     * are requested after that.
+     */
+    async function assertFailsAtChunk(
+      chunks: string[],
+      invalidChunkIndex: number,
+    ) {
+      const stream = new CountingStream(chunks);
+      await assert.rejects(toArray(parse(stream)));
+      assert.equal(
+        stream.chunksRequested,
+        invalidChunkIndex + 1,
+        `Expected to stop after requesting chunk ${invalidChunkIndex}, ` +
+          `but requested ${stream.chunksRequested} chunks`,
+      );
+      assert.ok(
+        stream.returned,
+        'Expected the input stream to be released after the error',
+      );
+    }
+
+    const cases: Array<[string, string[], number]> = [
+      ['bad value start', ['x', 'abc', 'def'], 0],
+      ['bad literal prefix', ['tr', 'uX', 'abc'], 1],
+      ['bad literal prefix at once', ['truX', 'abc'], 0],
+      ['bad number prefix', ['1.', '.2', 'abc'], 1],
+      ['bad number prefix at exponent', ['1e', 'X', 'abc'], 1],
+      ['bad number prefix with sign', ['--', '1', 'abc'], 0],
+      ['bad number leading zero', ['0', '1', 'abc'], 1],
+      ['bad unicode escape', ['"\\u1', 'g', 'abc'], 1],
+      ['bad escape', ['"\\', 'x', 'abc'], 1],
+      ['bad array separator', ['[1', ' 2', '3'], 1],
+      ['bad object separator', ['{"a": 1', ' "b": 2', '}'], 1],
+      ['bad object key', ['{"a"', ' 1', '}'], 1],
+      ['trailing content', ['[1]', ' x', 'abc'], 1],
+    ];
+    for (const [name, chunks, invalidChunkIndex] of cases) {
+      test(name, async () => {
+        await assertFailsAtChunk(chunks, invalidChunkIndex);
+      });
+    }
+
+    test('incomplete prefixes wait for more input', async () => {
+      // These prefixes are not valid on their own, but could still be
+      // completed into a valid document, so we must keep reading until the
+      // end of the input rather than rejecting them early.
+      for (const prefix of [
+        'tru',
+        'fals',
+        'nul',
+        '-',
+        '1.',
+        '1e',
+        '1e+',
+        '"\\u1',
+      ]) {
+        const stream = new CountingStream([prefix]);
+        await assert.rejects(
+          toArray(parse(stream)),
+          Error,
+          `Expected ${JSON.stringify(prefix)} to fail only at end of input`,
+        );
+        // One read for the chunk, one to discover the end of the stream.
+        assert.equal(
+          stream.chunksRequested,
+          2,
+          `Expected ${JSON.stringify(prefix)} to read until the end of input`,
+        );
+      }
+    });
+  });
+
+  suite('releasing early', () => {
+    test('consumer breaks out of the loop', async () => {
+      class TrackingStream implements AsyncIterable<string> {
+        chunksRequested = 0;
+        returned = false;
+        private readonly chunks: string[];
+        private index = 0;
+        constructor(chunks: string[]) {
+          this.chunks = chunks;
+        }
+        [Symbol.asyncIterator](): AsyncIterator<string> {
+          return {
+            next: () => {
+              this.chunksRequested++;
+              if (this.index >= this.chunks.length) {
+                return Promise.resolve({done: true, value: undefined});
+              }
+              return Promise.resolve({
+                done: false,
+                value: this.chunks[this.index++]!,
+              });
+            },
+            return: () => {
+              this.returned = true;
+              return Promise.resolve({done: true, value: undefined});
+            },
+          };
+        }
+      }
+      const stream = new TrackingStream(['[1,', '2', ',3', ',4', ']']);
+      for await (const value of parse(stream)) {
+        assert.deepEqual(value, [1]);
+        break;
+      }
+      assert.ok(
+        stream.returned,
+        'Expected the input stream to be released when the consumer exits early',
+      );
+    });
+  });
 });

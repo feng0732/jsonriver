@@ -47,6 +47,141 @@ function parseJsonNumber(str: string): number {
   return Number(str);
 }
 
+const enum NumberStatus {
+  /** A complete, valid JSON number. */
+  Valid,
+  /** Not valid on its own, but could still be extended into a valid number. */
+  Incomplete,
+  /** Cannot be extended into a valid JSON number. */
+  Invalid,
+}
+
+function isDigitCode(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+
+/**
+ * Classifies the first `len` characters of `input` as a possible JSON number.
+ *
+ * This is used to detect numbers that are already known to be invalid before
+ * we've seen the character that terminates them (or the end of input), so that
+ * we can fail as soon as the offending chunk arrives.
+ */
+function classifyNumber(input: Input, len: number): NumberStatus {
+  let i = 0;
+  if (i < len && input.peekCharCode(i) === 45) {
+    // '-'
+    i++;
+  }
+  if (i >= len) {
+    // Just a minus sign, more digits may follow.
+    return NumberStatus.Incomplete;
+  }
+  const firstDigit = input.peekCharCode(i);
+  if (firstDigit === 48) {
+    // '0': no more integer digits may follow.
+    i++;
+  } else if (firstDigit >= 49 && firstDigit <= 57) {
+    i++;
+    while (i < len && isDigitCode(input.peekCharCode(i))) {
+      i++;
+    }
+  } else {
+    return NumberStatus.Invalid;
+  }
+  if (i < len && input.peekCharCode(i) === 46) {
+    // '.'
+    i++;
+    if (i >= len) {
+      return NumberStatus.Incomplete;
+    }
+    if (!isDigitCode(input.peekCharCode(i))) {
+      return NumberStatus.Invalid;
+    }
+    i++;
+    while (i < len && isDigitCode(input.peekCharCode(i))) {
+      i++;
+    }
+  }
+  if (
+    i < len &&
+    (input.peekCharCode(i) === 101 || input.peekCharCode(i) === 69) // 'e' or 'E'
+  ) {
+    i++;
+    if (
+      i < len &&
+      (input.peekCharCode(i) === 43 || input.peekCharCode(i) === 45) // '+' or '-'
+    ) {
+      i++;
+    }
+    if (i >= len) {
+      return NumberStatus.Incomplete;
+    }
+    if (!isDigitCode(input.peekCharCode(i))) {
+      return NumberStatus.Invalid;
+    }
+    i++;
+    while (i < len && isDigitCode(input.peekCharCode(i))) {
+      i++;
+    }
+  }
+  if (i < len) {
+    return NumberStatus.Invalid;
+  }
+  return NumberStatus.Valid;
+}
+
+function hexDigitValue(c: number): number {
+  if (c >= 48 && c <= 57) {
+    return c - 48;
+  }
+  if (c >= 65 && c <= 70) {
+    return c - 55;
+  }
+  if (c >= 97 && c <= 102) {
+    return c - 87;
+  }
+  return -1;
+}
+
+/**
+ * Checks whether the start of the input is a prefix of one of the JSON literal
+ * values ('null', 'true' or 'false').
+ *
+ * Returns true if the input so far could still be extended into a literal, in
+ * which case we need more input. Throws if it already differs from the literal
+ * it starts with.
+ */
+function checkLiteralPrefix(input: Input): boolean {
+  let literal: string;
+  switch (input.peekCharCode(0)) {
+    case 0x6e: // 'n'
+      literal = 'null';
+      break;
+    case 0x74: // 't'
+      literal = 'true';
+      break;
+    case 0x66: // 'f'
+      literal = 'false';
+      break;
+    default:
+      return false;
+  }
+  // The complete literal wasn't present, otherwise tryToTakePrefix would have
+  // consumed it. So either we have a proper prefix (and need more input) or
+  // the input already diverges from the literal.
+  const len = Math.min(input.length, literal.length);
+  for (let i = 1; i < len; i++) {
+    if (input.peekCharCode(i) !== literal.charCodeAt(i)) {
+      throw new Error(
+        `Unexpected token, expected ${JSON.stringify(literal)} but found ` +
+          JSON.stringify(input.remaining()),
+      );
+    }
+  }
+  return true;
+}
+
 export class Tokenizer {
   readonly input: Input;
   private readonly handler: TokenHandler;
@@ -62,7 +197,28 @@ export class Tokenizer {
     return this.stack.length === 0 && this.input.length === 0;
   }
 
+  /**
+   * Signals that we're done with the input early, (e.g. because an error means
+   * we can't continue, or because the consumer stopped iterating) and releases
+   * the underlying stream.
+   */
+  async release(): Promise<void> {
+    await this.input.release();
+  }
+
   async pump(): Promise<void> {
+    try {
+      await this.pumpImpl();
+    } catch (e) {
+      // Once we've seen input that can't be part of a valid JSON document
+      // we're never going to read the stream again, so release it now rather
+      // than leaving it to the consumer.
+      await this.input.release();
+      throw e;
+    }
+  }
+
+  private async pumpImpl(): Promise<void> {
     const start = this.emittedTokens;
     while (true) {
       const before = this.emittedTokens;
@@ -172,20 +328,32 @@ export class Tokenizer {
             break;
           }
         }
-        if (i === this.input.length && !this.input.bufferComplete) {
-          // Return to expand the buffer, but since there's no terminator for a
-          // number, we need to mark that finding the end of the input isn't a
-          // sign of failure.
-          this.input.moreContentExpected = false;
+        const numberChars = this.input.slice(0, i);
+        if (i < this.input.length || this.input.bufferComplete) {
+          // We've seen the whole number (or the end of the input), so it must
+          // be valid.
+          this.input.advance(i);
+          const number = parseJsonNumber(numberChars);
+          this.handler.handleNumber(number);
+          this.emittedTokens++;
+          this.stack.pop();
+          this.input.moreContentExpected = true;
           return;
         }
-        const numberChars = this.input.slice(0, i);
-        this.input.advance(i);
-        const number = parseJsonNumber(numberChars);
-        this.handler.handleNumber(number);
-        this.emittedTokens++;
-        this.stack.pop();
-        this.input.moreContentExpected = true;
+        // The number might continue in the next chunk, but everything we've
+        // seen so far still has to be the start of a valid number.
+        if (classifyNumber(this.input, i) === NumberStatus.Invalid) {
+          throw new Error('Invalid number ' + JSON.stringify(numberChars));
+        }
+        // Return to expand the buffer, but since there's no terminator for a
+        // number, we need to mark that finding the end of the input isn't a
+        // sign of failure.
+        this.input.moreContentExpected = false;
+        return;
+      }
+      if (checkLiteralPrefix(this.input)) {
+        // We have a proper prefix of a literal, so we need more input to know
+        // whether it's valid.
         return;
       }
     }
@@ -210,6 +378,14 @@ export class Tokenizer {
       this.handler.handleObjectStart();
       this.emittedTokens++;
       return this.tokenizeObjectStart();
+    }
+    if (this.input.length > 0) {
+      // It's not the start of any valid JSON value, and no amount of
+      // additional input can change that, so we can fail right away.
+      throw new Error(
+        'Unexpected character ' +
+          JSON.stringify(String.fromCharCode(this.input.peekCharCode(0))),
+      );
     }
   }
 
@@ -245,25 +421,20 @@ export class Tokenizer {
         let value;
         switch (nextChar2) {
           case 'u': {
-            // need 4 more characters
+            // need 4 more characters, though we can already reject the escape
+            // if any of the characters we do have can't be a hex digit.
+            const limit = Math.min(6, this.input.length);
+            for (let j = 2; j < limit; j++) {
+              if (hexDigitValue(this.input.peekCharCode(j)) === -1) {
+                throw new Error('Bad Unicode escape in JSON');
+              }
+            }
             if (this.input.length < 6) {
               return;
             }
             let code = 0;
             for (let j = 2; j < 6; j++) {
-              const c = this.input.peekCharCode(j);
-              const digit =
-                c >= 48 && c <= 57
-                  ? c - 48
-                  : c >= 65 && c <= 70
-                    ? c - 55
-                    : c >= 97 && c <= 102
-                      ? c - 87
-                      : -1;
-              if (digit === -1) {
-                throw new Error('Bad Unicode escape in JSON');
-              }
-              code = (code << 4) | digit;
+              code = (code << 4) | hexDigitValue(this.input.peekCharCode(j));
             }
             this.input.advance(6);
             this.handler.handleStringMiddle(String.fromCharCode(code));
@@ -533,6 +704,8 @@ class Input {
   bufferComplete = false;
   moreContentExpected = true;
   private stream: AsyncIterator<string>;
+  private released = false;
+  private exhausted = false;
   constructor(stream: AsyncIterable<string>) {
     this.stream = stream[Symbol.asyncIterator]();
   }
@@ -566,6 +739,29 @@ class Input {
 
   remaining(): string {
     return this.buffer.slice(this.startIndex);
+  }
+
+  /**
+   * Releases the underlying stream, if it hasn't been released already.
+   *
+   * This tells the source that we won't be reading from it anymore, so that
+   * it can clean up any resources it's holding (e.g. a network response).
+   *
+   * Safe to call multiple times, and after the stream is exhausted.
+   */
+  async release(): Promise<void> {
+    if (this.released) {
+      return;
+    }
+    this.released = true;
+    // From now on there's no more input to be had, and the buffer no longer
+    // describes a complete document, so any further attempt to read will fail
+    // rather than silently spinning.
+    this.bufferComplete = true;
+    this.moreContentExpected = true;
+    if (!this.exhausted && typeof this.stream.return === 'function') {
+      await this.stream.return(undefined);
+    }
   }
 
   /**
@@ -605,6 +801,7 @@ class Input {
     const result = await this.stream.next();
     if (result.done) {
       this.bufferComplete = true;
+      this.exhausted = true;
       if (this.moreContentExpected) {
         throw new Error('Unexpected end of content');
       }

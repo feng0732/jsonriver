@@ -238,27 +238,56 @@ class Parser implements AsyncIterableIterator<JsonValue>, TokenHandler {
     if (this.finished) {
       return {done: true, value: undefined};
     }
-    while (true) {
-      this.progressed = false;
-      await this.tokenizer.pump();
-      if (this.toplevelValue === undefined) {
-        throw new Error(
-          'Internal error: toplevelValue should not be undefined after at least one call to pump()',
-        );
-      }
-      if (this.progressed) {
-        return {done: false, value: this.toplevelValue};
-      }
-      if (this.stateStack.length === 0) {
+    try {
+      while (true) {
+        this.progressed = false;
         await this.tokenizer.pump();
-        this.finished = true;
-        return {done: true, value: undefined};
+        if (this.toplevelValue === undefined) {
+          throw new Error(
+            'Internal error: toplevelValue should not be undefined after at least one call to pump()',
+          );
+        }
+        if (this.progressed) {
+          return {done: false, value: this.toplevelValue};
+        }
+        if (this.stateStack.length === 0) {
+          await this.tokenizer.pump();
+          this.finished = true;
+          return {done: true, value: undefined};
+        }
       }
+    } catch (e) {
+      // The input is not valid JSON, so we're done with it. The tokenizer has
+      // already released the underlying stream.
+      this.finished = true;
+      throw e;
     }
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<JsonValue> {
     return this;
+  }
+
+  /**
+   * Called when the consumer stops iterating before the stream is exhausted,
+   * e.g. via `break` out of a `for await` loop. Releases the input stream.
+   */
+  async return(): Promise<IteratorResult<JsonValue, undefined>> {
+    this.finished = true;
+    this.stateStack.length = 0;
+    await this.tokenizer.release();
+    return {done: true, value: undefined};
+  }
+
+  /**
+   * Called when the consumer injects an error into the iterator. Releases the
+   * input stream.
+   */
+  async throw(e?: unknown): Promise<IteratorResult<JsonValue, undefined>> {
+    this.finished = true;
+    this.stateStack.length = 0;
+    await this.tokenizer.release();
+    throw e;
   }
 
   handleNull(): void {
