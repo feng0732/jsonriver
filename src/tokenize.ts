@@ -52,6 +52,11 @@ export class Tokenizer {
   private readonly handler: TokenHandler;
   private stack = [State.ExpectingValue];
   private emittedTokens = 0;
+  // The characters of a number that we've scanned but whose end we haven't
+  // seen yet. Numbers have no terminator, so a number may span many chunks of
+  // input; we remember the prefix so that each new chunk only needs to be
+  // scanned once instead of rescanning the whole number from the start.
+  private pendingNumber: string | undefined = undefined;
 
   constructor(stream: AsyncIterable<string>, handler: TokenHandler) {
     this.input = new Input(stream);
@@ -83,6 +88,12 @@ export class Tokenizer {
         this.input.commit();
         return;
       }
+      // We can't make progress without more input. Everything before
+      // startIndex has been consumed (e.g. whitespace between values, or the
+      // prefix of a number) and will never be needed again, so drop it before
+      // waiting for more content. Otherwise the buffer would grow without
+      // bound (and be recopied on every append) as chunks arrive.
+      this.input.commit();
       const expanded = await this.input.tryToExpandBuffer();
       if (!expanded) {
         // No more input. Loop again so that any buffered tokens are processed
@@ -129,65 +140,87 @@ export class Tokenizer {
   }
 
   private tokenizeValue() {
-    this.input.skipPastWhitespace();
-    if (this.input.tryToTakePrefix('null')) {
-      this.handler.handleNull();
-      this.emittedTokens++;
-      this.stack.pop();
-      return;
-    }
-    if (this.input.tryToTakePrefix('true')) {
-      this.handler.handleBoolean(true);
-      this.emittedTokens++;
-      this.stack.pop();
-      return;
-    }
-    if (this.input.tryToTakePrefix('false')) {
-      this.handler.handleBoolean(false);
-      this.emittedTokens++;
-      this.stack.pop();
-      return;
-    }
-    if (this.input.length > 0) {
-      const ch = this.input.peekCharCode(0);
-      if ((ch >= 48 && ch <= 57) || ch === 45) {
-        // Slightly tricky spot, because numbers don't have a terminator,
-        // they might end on the end of input, or they might end because we hit
-        // a non-number character.
-        // Scan for the end of the number without allocating the entire
-        // remaining buffer.
-        let i = 0;
-        while (i < this.input.length) {
-          const c = this.input.peekCharCode(i);
-          if (
-            (c >= 48 && c <= 57) ||
-            c === 45 ||
-            c === 43 ||
-            c === 46 ||
-            c === 101 ||
-            c === 69
-          ) {
-            i++;
-          } else {
-            break;
-          }
-        }
-        if (i === this.input.length && !this.input.bufferComplete) {
-          // Return to expand the buffer, but since there's no terminator for a
-          // number, we need to mark that finding the end of the input isn't a
-          // sign of failure.
-          this.input.moreContentExpected = false;
-          return;
-        }
-        const numberChars = this.input.slice(0, i);
-        this.input.advance(i);
-        const number = parseJsonNumber(numberChars);
-        this.handler.handleNumber(number);
+    // If we're in the middle of a number we've already started scanning, don't
+    // skip whitespace: what's next may be the terminator of that number (or
+    // more of it). Whitespace was already skipped before scanning began.
+    const continuingNumber = this.pendingNumber !== undefined;
+    if (!continuingNumber) {
+      this.input.skipPastWhitespace();
+      if (this.input.tryToTakePrefix('null')) {
+        this.handler.handleNull();
         this.emittedTokens++;
         this.stack.pop();
-        this.input.moreContentExpected = true;
         return;
       }
+      if (this.input.tryToTakePrefix('true')) {
+        this.handler.handleBoolean(true);
+        this.emittedTokens++;
+        this.stack.pop();
+        return;
+      }
+      if (this.input.tryToTakePrefix('false')) {
+        this.handler.handleBoolean(false);
+        this.emittedTokens++;
+        this.stack.pop();
+        return;
+      }
+    }
+    let isNumberStart = continuingNumber;
+    if (!isNumberStart && this.input.length > 0) {
+      const ch = this.input.peekCharCode(0);
+      isNumberStart = (ch >= 48 && ch <= 57) || ch === 45;
+    }
+    if (isNumberStart) {
+      // Slightly tricky spot, because numbers don't have a terminator,
+      // they might end on the end of input, or they might end because we hit
+      // a non-number character.
+      // Scan for the end of the number without allocating the entire
+      // remaining buffer. Each chunk of a long number is scanned exactly once,
+      // since the part we've already scanned is moved into pendingNumber.
+      let i = 0;
+      while (i < this.input.length) {
+        const c = this.input.peekCharCode(i);
+        if (
+          (c >= 48 && c <= 57) ||
+          c === 45 ||
+          c === 43 ||
+          c === 46 ||
+          c === 101 ||
+          c === 69
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (i === this.input.length && !this.input.bufferComplete) {
+        // Return to expand the buffer, but since there's no terminator for a
+        // number, we need to mark that finding the end of the input isn't a
+        // sign of failure.
+        //
+        // Remember the chars we scanned so far and drop them from the buffer:
+        // otherwise every new chunk would rescan the whole number and the
+        // buffer would be recopied as it grows.
+        this.pendingNumber =
+          (this.pendingNumber ?? '') + this.input.slice(0, i);
+        this.input.advance(i);
+        this.input.moreContentExpected = false;
+        return;
+      }
+      let numberChars: string;
+      if (continuingNumber) {
+        numberChars = this.pendingNumber! + this.input.slice(0, i);
+        this.pendingNumber = undefined;
+      } else {
+        numberChars = this.input.slice(0, i);
+      }
+      this.input.advance(i);
+      const number = parseJsonNumber(numberChars);
+      this.handler.handleNumber(number);
+      this.emittedTokens++;
+      this.stack.pop();
+      this.input.moreContentExpected = true;
+      return;
     }
     if (this.input.tryToTakePrefix('"')) {
       this.stack.pop();

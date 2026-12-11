@@ -273,4 +273,43 @@ suite('parse', () => {
     await assertSameAsJsonParse('__proto__', '{"__proto__":""}', true);
     await assertSameAsJsonParse('toString', '{"toString":null}', true);
   });
+
+  test('numbers stay incomplete until terminated, however chunked', async () => {
+    // A number with no terminator may only be yielded once it is known to be
+    // complete. With the input ending at end-of-stream that happens at the
+    // end of the stream; with a terminator it happens when the terminator
+    // (or a further chunk) arrives. The values yielded must be identical
+    // regardless of the chunking.
+    const digits = '123456789'.repeat(1_000);
+    for (const suffix of ['', ' ', '\n']) {
+      const json = `[${digits}${suffix}]`;
+      const expectedFirst = Number(digits);
+      const values = await toArray(
+        mapStructuralClone(parse(makeStreamOfChunks(json, 7))),
+      );
+      for (const value of values) {
+        const arr = value as unknown[];
+        if (arr.length === 1) {
+          assert.equal(arr[0], expectedFirst);
+        }
+      }
+      const final = values[values.length - 1];
+      assert.deepEqual(final, JSON.parse(json));
+    }
+  });
+
+  test('long runs of whitespace parse the same across chunks', async () => {
+    // Correctness counterpart to the buffer-growth regression test in
+    // tokenize_test.ts: a large interior run of whitespace delivered in many
+    // small chunks must still parse correctly.
+    const chunkSize = 1_024;
+    const whitespaceChunks = 4_096; // ~4 MiB
+    const json = '[1,' + ' '.repeat(chunkSize * whitespaceChunks) + '2]';
+    const stream = makeStreamOfChunks(json, chunkSize);
+    let result;
+    for await (const value of parse(stream)) {
+      result = value;
+    }
+    assert.deepEqual(result, [1, 2]);
+  });
 });

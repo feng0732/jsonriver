@@ -11,7 +11,7 @@ import {
   TokenHandler,
   tokenize as rawTokenize,
 } from '../tokenize.js';
-import {makeStream, toArray} from './utils.js';
+import {makeStream, makeStreamOfChunks, toArray} from './utils.js';
 
 async function toFlatArray<T>(iter: AsyncIterable<T[]>): Promise<T[]> {
   return (await toArray(iter)).flat();
@@ -205,5 +205,87 @@ suite('tokenizeJsonStream', () => {
     assert.deepEqual(await toFlatArray(tokens), [
       {type: JsonTokenType.Number, value: 6.02e23},
     ]);
+  });
+  test('can tokenize a long number split across many chunks', async () => {
+    const digits = '1'.repeat(100_000);
+    const tokens = tokenize(makeStreamOfChunks(digits, 16));
+    assert.deepEqual(await toFlatArray(tokens), [
+      {type: JsonTokenType.Number, value: Number(digits)},
+    ]);
+  });
+  test('can tokenize a long number ending on a chunk boundary', async () => {
+    // The terminator arrives in a separate chunk from the last digit.
+    const digits = '9'.repeat(1_000);
+    const tokens = tokenize(makeStreamOfChunks(`[${digits},0]`, 16));
+    assert.deepEqual(await toFlatArray(tokens), [
+      {type: JsonTokenType.ArrayStart, value: undefined},
+      {type: JsonTokenType.Number, value: Number(digits)},
+      {type: JsonTokenType.Number, value: 0},
+      {type: JsonTokenType.ArrayEnd, value: undefined},
+    ]);
+  });
+  test('can tokenize a long number followed by whitespace in chunks', async () => {
+    const digits = '3'.repeat(10_000);
+    const tokens = tokenize(makeStreamOfChunks(`[${digits}\t\n  ]`, 16));
+    assert.deepEqual(await toFlatArray(tokens), [
+      {type: JsonTokenType.ArrayStart, value: undefined},
+      {type: JsonTokenType.Number, value: Number(digits)},
+      {type: JsonTokenType.ArrayEnd, value: undefined},
+    ]);
+  });
+
+  test('buffer does not grow with whitespace between values', async () => {
+    // Regression test: while waiting for more input, consumed content
+    // (whitespace in particular) must be dropped from the buffer rather than
+    // accumulating for the lifetime of the parse.
+    const whitespaceChunks = 4_096; // 4 MiB of whitespace at 1 KiB each
+    const chunkSize = 1_024;
+    const whitespace = ' '.repeat(chunkSize);
+    let maxBufferedLength = 0;
+    let nextChunk = 0;
+    // A hand-written iterator (rather than an async generator) so that we can
+    // inspect the tokenizer's buffer right before each new chunk is supplied.
+    const stream: AsyncIterable<string> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          maxBufferedLength = Math.max(
+            maxBufferedLength,
+            tokenizer.input.length,
+          );
+          if (nextChunk === 0) {
+            nextChunk++;
+            return Promise.resolve({done: false, value: '[1,'});
+          }
+          if (nextChunk <= whitespaceChunks) {
+            nextChunk++;
+            return Promise.resolve({done: false, value: whitespace});
+          }
+          if (nextChunk === whitespaceChunks + 1) {
+            nextChunk++;
+            return Promise.resolve({done: false, value: '2]'});
+          }
+          return Promise.resolve({done: true, value: undefined});
+        },
+      }),
+    };
+    const tokenizer = rawTokenize(stream, {
+      handleNull() {},
+      handleBoolean() {},
+      handleNumber() {},
+      handleStringStart() {},
+      handleStringMiddle() {},
+      handleStringEnd() {},
+      handleArrayStart() {},
+      handleArrayEnd() {},
+      handleObjectStart() {},
+      handleObjectEnd() {},
+    });
+    while (!tokenizer.isDone()) {
+      await tokenizer.pump();
+    }
+    assert.ok(
+      maxBufferedLength <= chunkSize * 2,
+      `Retained ${maxBufferedLength} chars, expected at most ${chunkSize * 2}`,
+    );
   });
 });
